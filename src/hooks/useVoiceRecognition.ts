@@ -66,11 +66,33 @@ export function useVoiceRecognition({
   const callbackRef = useRef(onFinalTranscript);
   callbackRef.current = onFinalTranscript;
 
+  const detachRecognition = (recognition: SpeechRecognitionInstance) => {
+    recognition.onstart = null;
+    recognition.onend = null;
+    recognition.onerror = null;
+    recognition.onresult = null;
+  };
+
   const stopListening = useCallback(() => {
+    const recognition = recognitionRef.current;
+    if (!recognition) {
+      setIsListening(false);
+      setInterimText('');
+      return;
+    }
+
     try {
-      recognitionRef.current?.stop();
+      recognition.stop();
     } catch {
-      // Ignore already-stopped state
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+        detachRecognition(recognition);
+        try {
+          recognition.abort();
+        } catch {
+          // Recognition may already have stopped.
+        }
+      }
     }
     setIsListening(false);
     setInterimText('');
@@ -87,24 +109,47 @@ export function useVoiceRecognition({
 
     setError(null);
     setInterimText('');
+    setIsListening(false);
 
-    try {
-      recognitionRef.current?.abort();
-    } catch {
-      // Ignore abort errors
+    const previousRecognition = recognitionRef.current;
+    if (previousRecognition) {
+      recognitionRef.current = null;
+      detachRecognition(previousRecognition);
+      try {
+        previousRecognition.abort();
+      } catch {
+        // The previous recognition session may already have ended.
+      }
     }
 
-    const recognition = new Ctor();
+    if (!window.isSecureContext) {
+      setError(
+        'Voice typing requires a secure connection (HTTPS). Please open the site over HTTPS and try again.'
+      );
+      return;
+    }
+
+    let recognition: SpeechRecognitionInstance;
+    try {
+      recognition = new Ctor();
+    } catch {
+      setError('Could not initialize voice typing. Please reload and try again.');
+      return;
+    }
+
     recognition.lang = speechLang;
     recognition.continuous = false;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
+    recognitionRef.current = recognition;
 
     recognition.onstart = () => {
+      if (recognitionRef.current !== recognition) return;
       setIsListening(true);
     };
 
     recognition.onresult = (event: SpeechRecognitionEventLike) => {
+      if (recognitionRef.current !== recognition) return;
       let interim = '';
       let finalChunk = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -123,30 +168,43 @@ export function useVoiceRecognition({
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
+      if (recognitionRef.current !== recognition) return;
       setIsListening(false);
       setInterimText('');
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+      const errorMessages: Record<string, string> = {
+        'not-allowed':
+          'Microphone access is blocked. Allow it in your browser or device settings, then try again.',
+        'service-not-allowed':
+          'Voice recognition is blocked by the browser or device settings.',
+        'no-speech': 'No speech detected. Tap the microphone and speak clearly.',
+        'audio-capture': 'No working microphone was found. Check your device and try again.',
+        network: 'Voice recognition needs an internet connection. Check your connection and retry.',
+        'language-not-supported':
+          'This voice language is not supported by the browser. Choose another language and retry.',
+        'bad-grammar': 'Voice recognition could not process this request. Please try again.',
+      };
+      if (event.error !== 'aborted') {
         setError(
-          'Microphone permission was denied. Please allow microphone access in your browser to use voice typing.'
+          errorMessages[event.error] ??
+            `Voice recognition error (${event.error}). Please try again.`
         );
-      } else if (event.error === 'no-speech') {
-        setError('No speech detected. Tap the microphone and speak clearly.');
-      } else if (event.error === 'audio-capture') {
-        setError('No microphone found on this device.');
-      } else if (event.error !== 'aborted') {
-        setError(`Voice recognition error (${event.error}). Please try again.`);
       }
     };
 
     recognition.onend = () => {
+      if (recognitionRef.current !== recognition) return;
+      recognitionRef.current = null;
       setIsListening(false);
       setInterimText('');
     };
 
-    recognitionRef.current = recognition;
     try {
       recognition.start();
     } catch {
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+        detachRecognition(recognition);
+      }
       setIsListening(false);
       setError('Could not start microphone. Please try again.');
     }
@@ -154,13 +212,23 @@ export function useVoiceRecognition({
 
   useEffect(() => {
     return () => {
-      try {
-        recognitionRef.current?.abort();
-      } catch {
-        // Ignore cleanup errors
+      const recognition = recognitionRef.current;
+      recognitionRef.current = null;
+      if (recognition) {
+        detachRecognition(recognition);
+        try {
+          recognition.abort();
+        } catch {
+          // Recognition may already have stopped.
+        }
       }
     };
   }, []);
+
+  const toggleListening = useCallback(() => {
+    if (isListening) stopListening();
+    else startListening();
+  }, [isListening, startListening, stopListening]);
 
   return {
     isSupported,
@@ -170,9 +238,6 @@ export function useVoiceRecognition({
     clearError: () => setError(null),
     startListening,
     stopListening,
-    toggleListening: () => {
-      if (isListening) stopListening();
-      else startListening();
-    },
+    toggleListening,
   };
 }

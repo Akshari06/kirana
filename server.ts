@@ -3257,9 +3257,13 @@ async function startServer() {
         .catch(next);
     });
   } else {
+    app.use('/kirana', express.static(distDir));
     app.use(express.static(distDir));
     app.get('*', (req, res) => {
-      if (req.path.startsWith('/assets/')) {
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/kirana/assets/')
+      ) {
         res.status(404).end();
         return;
       }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
@@ -70,6 +70,16 @@ const SPEECH_LANGS: { code: SpeechLang; label: string }[] = [
   { code: 'hi-IN', label: 'हिन्दी' },
 ];
 
+const SUPPORTED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
+const SUPPORTED_IMAGE_EXTENSION = /\.(heic|heif|jpe?g|png|webp)$/i;
+
 export const ChithaModal: React.FC<ChithaModalProps> = ({
   isOpen,
   onClose,
@@ -101,10 +111,17 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   const [ocrError, setOcrError] = useState<string | null>(null);
 
   const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [isOpeningCamera, setIsOpeningCamera] = useState(false);
+  const [isCameraReady, setIsCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cameraRequestIdRef = useRef(0);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const ocrAbortControllerRef = useRef<AbortController | null>(null);
 
   // Sync default speech lang when UI language toggles
   useEffect(() => {
@@ -164,33 +181,65 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   });
 
   // Clean up camera stream whenever modal closes or camera stops
-  const stopCameraStream = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+  const stopCameraStream = useCallback(() => {
+    cameraRequestIdRef.current += 1;
+    setIsOpeningCamera(false);
+    const stream = streamRef.current;
+    streamRef.current = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
     }
+    setIsCameraReady(false);
     setIsCameraOpen(false);
-  };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) {
       stopCameraStream();
       voice.stopListening();
+      ocrAbortControllerRef.current?.abort();
     }
-    return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
-    };
-  }, [isOpen]);
+  }, [isOpen, stopCameraStream, voice.stopListening]);
+
+  useEffect(
+    () => () => {
+      cameraRequestIdRef.current += 1;
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      ocrAbortControllerRef.current?.abort();
+    },
+    []
+  );
 
   // Attach MediaStream to <video> element once camera view opens
   useEffect(() => {
-    if (isCameraOpen && videoRef.current && streamRef.current) {
-      videoRef.current.srcObject = streamRef.current;
-      videoRef.current.play().catch(() => {});
+    if (!isCameraOpen) return;
+
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video || !stream) {
+      setCameraError('Camera preview could not start. Close it and try again.');
+      setIsCameraOpen(false);
+      return;
     }
+
+    video.srcObject = stream;
+    void video.play().catch(() => {
+      if (streamRef.current === stream) {
+        setCameraError(
+          'Camera opened but the preview could not start. Close the camera and try again.'
+        );
+      }
+    });
+
+    return () => {
+      video.pause();
+      if (video.srcObject === stream) {
+        video.srcObject = null;
+      }
+    };
   }, [isCameraOpen]);
 
   const analysis = useMemo(
@@ -214,6 +263,9 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     mimeType: string,
     label: string
   ) => {
+    ocrAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    ocrAbortControllerRef.current = controller;
     setImagePreviewUrl(dataUrl);
     setImageMimeType(mimeType);
     setImageLabel(label);
@@ -230,16 +282,17 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
           mimeType,
           catalogHints,
         }),
+        signal: controller.signal,
       });
       const rawText = (await res.text()).trim();
       let payload: {
         items?: Array<{
-          rawText: string;
-          itemName: string;
+          rawText?: string;
+          itemName?: string;
           quantityValue?: number;
           quantityUnit?: string;
           quantity?: number;
-        }>;
+        } | null>;
         error?: string;
       } | null = null;
 
@@ -259,7 +312,14 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
         return;
       }
 
-      const extracted = payload.items ?? [];
+      const extracted = (payload.items ?? []).filter(
+        (item): item is NonNullable<typeof item> & { itemName: string } =>
+          Boolean(
+            item &&
+              typeof item.itemName === 'string' &&
+              item.itemName.trim()
+          )
+      );
       if (extracted.length === 0) {
         setOcrError(
           lang === 'kn'
@@ -270,8 +330,11 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
       }
 
       const textLines = extracted.map((i) => {
-        const val = i.quantityValue ?? i.quantity ?? 1;
-        const unit = (i.quantityUnit || '').trim();
+        const quantity = [i.quantityValue, i.quantity].find(
+          (value) => Number.isFinite(value) && (value ?? 0) > 0
+        );
+        const val = quantity ?? 1;
+        const unit = typeof i.quantityUnit === 'string' ? i.quantityUnit.trim() : '';
         if (unit) return `${i.itemName} – ${val} ${unit}`;
         return val > 1 ? `${i.itemName} – ${val}` : i.itemName;
       });
@@ -282,19 +345,26 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
       );
       appendLinesToReview(
         extracted.map((i) => ({
-          rawLine: i.itemName || i.rawText,
-          quantityValue: i.quantityValue ?? i.quantity ?? 1,
-          quantityUnit: i.quantityUnit ?? '',
+          rawLine: i.itemName.trim() || i.rawText?.trim() || 'Unrecognized item',
+          quantityValue:
+            [i.quantityValue, i.quantity].find(
+              (value) => Number.isFinite(value) && (value ?? 0) > 0
+            ) ?? 1,
+          quantityUnit: typeof i.quantityUnit === 'string' ? i.quantityUnit : '',
         }))
       );
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted) return;
       setOcrError(
         lang === 'kn'
           ? 'ಸರ್ವರ್ ಸಂಪರ್ಕದಲ್ಲಿ ದೋಷವಾಗಿದೆ. ದಯವಿಟ್ಟು ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
           : 'Network error while reading the image. Please check your connection and retry.'
       );
     } finally {
-      setIsScanningImage(false);
+      if (ocrAbortControllerRef.current === controller) {
+        ocrAbortControllerRef.current = null;
+        setIsScanningImage(false);
+      }
     }
   };
 
@@ -305,8 +375,18 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     e.target.value = '';
     if (!file) return;
 
-    if (!file.type.startsWith('image/') && !/\.(heic|heif|jpg|jpeg|png|webp)$/i.test(file.name)) {
+    stopCameraStream();
+    setCameraError(null);
+    const mimeType = file.type.toLowerCase();
+    if (
+      !SUPPORTED_IMAGE_MIMES.has(mimeType) &&
+      !SUPPORTED_IMAGE_EXTENSION.test(file.name)
+    ) {
       setOcrError('Please select a valid image file (JPG, PNG, WebP, or HEIC).');
+      return;
+    }
+    if (file.size === 0) {
+      setOcrError('The selected image is empty. Please choose another image.');
       return;
     }
     if (file.size > 20 * 1024 * 1024) {
@@ -318,6 +398,10 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     setIsScanningImage(true);
     try {
       const processed = await preprocessImageForOcr(file);
+      if (!isOpenRef.current) {
+        setIsScanningImage(false);
+        return;
+      }
       await runImageOcr(processed.dataUrl, processed.mimeType, file.name);
     } catch (err) {
       setIsScanningImage(false);
@@ -332,51 +416,107 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   const handleOpenCamera = async () => {
     setCameraError(null);
     setOcrError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
+    if (!isOpenRef.current) return;
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       setCameraError(
-        'Camera capture is not supported in this browser. Please use Upload Image instead.'
+        'Live camera preview requires a secure, supported browser. Opening the device camera picker instead.'
       );
+      cameraInputRef.current?.click();
       return;
     }
 
+    if (isOpeningCamera) return;
+    const requestId = ++cameraRequestIdRef.current;
+    setIsOpeningCamera(true);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
         audio: false,
       });
+
+      if (requestId !== cameraRequestIdRef.current || !isOpenRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      if (stream.getVideoTracks().length === 0) {
+        stream.getTracks().forEach((track) => track.stop());
+        throw new Error('No camera track was returned.');
+      }
+
       streamRef.current = stream;
+      setIsCameraReady(false);
       setIsCameraOpen(true);
     } catch (err: unknown) {
       const name = err instanceof Error ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      if (requestId === cameraRequestIdRef.current) {
+        const cameraErrors: Record<string, string> = {
+          NotAllowedError:
+            'Camera access is blocked. Allow it in your browser or device settings, or use Upload Image.',
+          PermissionDeniedError:
+            'Camera access is blocked. Allow it in your browser or device settings, or use Upload Image.',
+          SecurityError:
+            'Camera access is blocked by browser security settings. Use HTTPS or upload an image.',
+          NotFoundError:
+            'No camera was found on this device. Please use Upload Image.',
+          DevicesNotFoundError:
+            'No camera was found on this device. Please use Upload Image.',
+          NotReadableError:
+            'The camera is busy in another app. Close that app and try again.',
+          TrackStartError:
+            'The camera is busy in another app. Close that app and try again.',
+          OverconstrainedError:
+            'The camera could not use the requested settings. Please retry or upload an image.',
+          AbortError: 'Camera startup was interrupted. Please try again.',
+        };
         setCameraError(
-          'Camera permission was denied. Please allow camera access in your browser or use Upload Image.'
+          cameraErrors[name] ??
+            'Could not start the camera. Check that it is connected and not in use, or use Upload Image.'
         );
-      } else {
-        setCameraError(
-          'Could not access camera on this device. Please use Upload Image instead.'
-        );
+      }
+    } finally {
+      if (requestId === cameraRequestIdRef.current) {
+        setIsOpeningCamera(false);
       }
     }
   };
 
   const handleCapturePhoto = () => {
     const video = videoRef.current;
-    if (!video || video.videoWidth === 0) return;
+    if (!video || !isCameraReady || video.videoWidth === 0) {
+      setCameraError('Camera preview is not ready yet. Wait a moment and try again.');
+      return;
+    }
 
-    const maxDim = 1600;
-    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    stopCameraStream();
-    void runImageOcr(dataUrl, 'image/jpeg', 'Camera Photo');
+    try {
+      const maxDim = 1600;
+      const scale = Math.min(
+        1,
+        maxDim / Math.max(video.videoWidth, video.videoHeight)
+      );
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Could not prepare the photo for reading.');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      if (!dataUrl.startsWith('data:image/jpeg;base64,')) {
+        throw new Error('Could not encode the captured photo.');
+      }
+      setCameraError(null);
+      stopCameraStream();
+      void runImageOcr(dataUrl, 'image/jpeg', 'Camera Photo');
+    } catch {
+      setCameraError(
+        'Could not capture this photo. Keep the camera open and try again, or use Upload Image.'
+      );
+    }
   };
 
   const handleParseTypedText = (text: string) => {
@@ -654,7 +794,10 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                 <button
                   type="button"
                   disabled={isScanningImage}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    stopCameraStream();
+                    fileInputRef.current?.click();
+                  }}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#E2DACA] bg-[#FCFBF7] px-3 py-2 text-xs font-semibold text-[#1F241F] transition-colors hover:bg-[#F8F5EE] disabled:opacity-50 whitespace-nowrap"
                 >
                   <Upload className="h-3.5 w-3.5 text-[#236B48]" />
@@ -665,23 +808,39 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
+                  onChange={handleImageFileUpload}
+                  className="hidden"
+                />
+                <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*,.heic,.heif"
+                  capture="environment"
                   onChange={handleImageFileUpload}
                   className="hidden"
                 />
 
                 <button
                   type="button"
-                  disabled={isScanningImage}
+                  disabled={isScanningImage || isOpeningCamera}
                   onClick={() => {
                     if (isCameraOpen) stopCameraStream();
                     else void handleOpenCamera();
                   }}
                   className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#E2DACA] bg-[#FCFBF7] px-3 py-2 text-xs font-semibold text-[#1F241F] transition-colors hover:bg-[#F8F5EE] disabled:opacity-50 whitespace-nowrap"
                 >
-                  <Camera className="h-3.5 w-3.5 text-[#236B48]" />
+                  {isOpeningCamera ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#236B48]" />
+                  ) : (
+                    <Camera className="h-3.5 w-3.5 text-[#236B48]" />
+                  )}
                   <span>
-                    {isCameraOpen
+                    {isOpeningCamera
+                      ? lang === 'kn'
+                        ? 'ಕ್ಯಾಮೆರಾ ತೆರೆಯಲಾಗುತ್ತಿದೆ...'
+                        : 'Opening Camera...'
+                      : isCameraOpen
                       ? lang === 'kn'
                         ? 'ಕ್ಯಾಮೆರಾ ಮುಚ್ಚಿ'
                         : 'Close Camera'
@@ -697,21 +856,37 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                 <div className="mt-3 overflow-hidden rounded-xl border border-[#ECE7DC] bg-[#FAF7F0]">
                   <video
                     ref={videoRef}
+                    autoPlay
                     playsInline
                     muted
+                    onCanPlay={() => setIsCameraReady(true)}
+                    onError={() => {
+                      setIsCameraReady(false);
+                      setCameraError(
+                        'Camera preview failed. Close the camera and try again, or use Upload Image.'
+                      );
+                    }}
                     className="h-44 w-full object-cover"
                   />
                   <div className="flex items-center justify-between gap-2 bg-[#F8F5EE] px-3 py-2">
                     <span className="text-[11px] text-[#5F645E]">
-                      {lang === 'kn'
+                      {!isCameraReady
+                        ? lang === 'kn'
+                          ? 'ಕ್ಯಾಮೆರಾ ಚಿತ್ರಕ್ಕಾಗಿ ಕಾಯಲಾಗುತ್ತಿದೆ...'
+                          : 'Waiting for camera preview...'
+                        : lang === 'kn'
                         ? 'ನಿಮ್ಮ ಚೀಟಿಯನ್ನು ಸ್ಪಷ್ಟವಾಗಿ ಕ್ಯಾಮೆರಾ ಮುಂದೆ ಹಿಡಿಯಿರಿ'
                         : 'Hold handwritten or printed list steady'}
                     </span>
                     <button
                       type="button"
                       onClick={handleCapturePhoto}
+                      disabled={!isCameraReady || isScanningImage}
                       className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
-                      style={{ backgroundColor: activeStore.accentHex }}
+                      style={{
+                        backgroundColor: activeStore.accentHex,
+                        opacity: isCameraReady ? 1 : 0.6,
+                      }}
                     >
                       <Camera className="h-3.5 w-3.5" />
                       <span>{lang === 'kn' ? 'ಸೆರೆಹಿಡಿಯಿರಿ' : 'Capture'}</span>
@@ -721,10 +896,22 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
               )}
 
               {cameraError && (
-                <p className="mt-2 flex items-start gap-1.5 text-xs text-[#B84A27]">
-                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{cameraError}</span>
-                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#B84A27]">
+                  <p className="flex min-w-0 flex-1 items-start gap-1.5">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{cameraError}</span>
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopCameraStream();
+                      cameraInputRef.current?.click();
+                    }}
+                    className="shrink-0 font-semibold underline underline-offset-2"
+                  >
+                    {lang === 'kn' ? 'ಸಾಧನ ಕ್ಯಾಮೆರಾ ಬಳಸಿ' : 'Use device camera'}
+                  </button>
+                </div>
               )}
 
               {/* Uploaded / Captured List Preview + OCR Status */}

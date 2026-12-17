@@ -1,9 +1,31 @@
 /**
  * Normalizes uploaded or photographed grocery list images client-side before OCR:
- * - Handles large phone photos (10MB+), PNG, WebP, BMP, and EXIF-rotated photos.
+ * - Handles large phone photos (10MB+), PNG, WebP, HEIC/HEIF, and EXIF-rotated photos.
  * - Auto-orients via browser image decoding + resizes to max 1600px on the longest edge.
  * - Outputs a clean, crisp JPEG data URL well under API payload limits.
  */
+function getOriginalMimeType(file: File): string {
+  const declaredMime = file.type.toLowerCase();
+  if (
+    ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/heic', 'image/heif'].includes(
+      declaredMime
+    )
+  ) {
+    return declaredMime === 'image/jpg' ? 'image/jpeg' : declaredMime;
+  }
+
+  const extension = file.name.split('.').pop()?.toLowerCase();
+  const mimeByExtension: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    heic: 'image/heic',
+    heif: 'image/heif',
+  };
+  return mimeByExtension[extension ?? ''] ?? 'image/jpeg';
+}
+
 export async function preprocessImageForOcr(
   file: File,
   maxDimension = 1600,
@@ -50,6 +72,10 @@ export async function preprocessImageForOcr(
         ctx.drawImage(bitmap, 0, 0, targetW, targetH);
 
         const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+        if (!dataUrl.startsWith('data:image/jpeg;base64,')) {
+          const rawUrl = await readRawDataUrl();
+          return { dataUrl: rawUrl, mimeType: getOriginalMimeType(file) };
+        }
         return { dataUrl, mimeType: 'image/jpeg' };
       } finally {
         bitmap.close();
@@ -73,20 +99,24 @@ export async function preprocessImageForOcr(
     canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
     canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
     const ctx = canvas.getContext('2d');
-    if (!ctx) return { dataUrl: rawUrl, mimeType: file.type || 'image/jpeg' };
+    if (!ctx) {
+      return { dataUrl: rawUrl, mimeType: getOriginalMimeType(file) };
+    }
 
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+    if (!dataUrl.startsWith('data:image/jpeg;base64,')) {
+      return { dataUrl: rawUrl, mimeType: getOriginalMimeType(file) };
+    }
     return {
-      dataUrl: canvas.toDataURL('image/jpeg', jpegQuality),
+      dataUrl,
       mimeType: 'image/jpeg',
     };
   } catch {
     // If browser cannot decode HEIC/HEIF onto canvas, pass raw base64 directly to Gemini Vision (which natively supports HEIC)
     const rawUrl = await readRawDataUrl();
-    const mime =
-      file.type && file.type.startsWith('image/') ? file.type : 'image/jpeg';
-    return { dataUrl: rawUrl, mimeType: mime };
+    return { dataUrl: rawUrl, mimeType: getOriginalMimeType(file) };
   }
 }

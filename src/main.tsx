@@ -1,0 +1,42 @@
+import { createRoot } from 'react-dom/client';
+import App from './App.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import './index.css';
+
+// Tier 1 Google Maps Platform quota & auth listener (Demo Key safeguard)
+(window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {
+  window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+};
+
+const origConsoleError = console.error;
+console.error = (...args: unknown[]) => {
+  origConsoleError.apply(console, args);
+  const msg = args.map((a) => String(a)).join(' ');
+  if (
+    msg.includes('OverQuotaMapError') ||
+    msg.includes('QuotaExceededError')
+  ) {
+    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+  }
+};
+
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason as { message?: unknown } | string | undefined;
+  const msg =
+    reason && typeof reason === 'object' && 'message' in reason
+      ? String(reason.message ?? '')
+      : String(reason ?? '');
+  if (
+    msg.includes('WebSocket closed without opened') ||
+    msg.includes('failed to connect to websocket')
+  ) {
+    event.preventDefault();
+  }
+});
+
+createRoot(document.getElementById('root')!).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>
+);
+

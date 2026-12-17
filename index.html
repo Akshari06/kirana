@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23236B48'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='Georgia,serif' font-weight='700' font-size='34' fill='%23FCFBF7'%3EK%3C/text%3E%3C/svg%3E"
+    />
+    <title>KiranaSetu — Neighborhood Kirana Courtyard</title>
+    <meta
+      name="description"
+      content="Sunlit South Indian neighborhood Kirana discovery, live stock verification, Chitha list matching, and multi-store grocery basket fulfilment."
+    />
+    <meta property="og:title" content="KiranaSetu — Neighborhood Kirana Courtyard" />
+    <meta
+      property="og:description"
+      content="Discover local Shivamogga Kirana stores, check real-time stock, upload your Chitha list, and complete your grocery basket seamlessly."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Noto+Sans+Kannada:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.addEventListener('unhandledrejection', function (event) {
+        try {
+          var reason = event && event.reason;
+          var msg =
+            reason && typeof reason === 'object' && 'message' in reason
+              ? String(reason.message)
+              : String(reason || '');
+          if (
+            msg.indexOf('WebSocket closed without opened') !== -1 ||
+            msg.indexOf('failed to connect to websocket') !== -1
+          ) {
+            event.preventDefault();
+          }
+        } catch (_err) {
+          // Ignore handler failures
+        }
+      });
+    </script>
+  </head>
+  <body class="bg-[#FCFBF7] text-[#1F241F] antialiased selection:bg-[#EAF5EE] selection:text-[#236B48]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
